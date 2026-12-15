@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Simple TV remote glyph: rounded slab + d-pad dots -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <path
+        android:fillColor="#26313D"
+        android:pathData="M14,4 L34,4 A6,6 0 0,1 40,10 L40,38 A6,6 0 0,1 34,44 L14,44 A6,6 0 0,1 8,38 L8,10 A6,6 0 0,1 14,4 Z" />
+    <path
+        android:fillColor="#2E7CD6"
+        android:pathData="M24,11 m-4,0 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M24,21 m-5,0 a5,5 0 1,0 10,0 a5,5 0 1,0 -10,0" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M24,31 m-3,0 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0 M18,31 m-2,0 a2,2 0 1,0 4,0 a2,2 0 1,0 -4,0 M30,31 m-2,0 a2,2 0 1,0 4,0 a2,2 0 1,0 -4,0" />
+    <path
+        android:fillColor="#C0392B"
+        android:pathData="M37,11 m-2.5,0 a2.5,2.5 0 1,0 5,0 a2.5,2.5 0 1,0 -5,0" />
+</vector>

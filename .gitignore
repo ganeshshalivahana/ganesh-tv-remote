@@ -1,0 +1,11 @@
+# Build output (regenerate with .\build.ps1)
+/build/
+
+# Signing keystore — NEVER commit private signing keys
+*.keystore
+*.jks
+
+# Local SDK config
+local.properties
+
+.DS_Store
