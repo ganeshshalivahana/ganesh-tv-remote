@@ -54,6 +54,22 @@ implemented against their public protocols and verified against local mocks.
    unlocked phone can control the TV while connected. Don't clear the app's
    data, or you'll need to pair again.
 
+## Compatibility
+
+- **Phones**: Android 5.0 (API 21)+ — essentially every Android phone since
+  2014 — up to current Android versions. One universal APK (pure Java/dex,
+  no native phone libraries; the TV-side daemon binary is pushed over ADB
+  at runtime, so phone CPU architecture doesn't matter).
+- **All OEM skins** (Pixel, Samsung, Xiaomi/MIUI, Oppo/OnePlus, Vivo,
+  Realme, Motorola, …): the lifetime connection runs as a foreground
+  service; on aggressive battery savers, tap **🔋 Battery unrestricted**
+  in the Connection panel once so Android exempts the app from kill lists.
+- Graceful degradation on older Android: QS tile needs API 24+ (absent
+  below), battery prompt needs API 23+, background blur blobs need
+  API 31+ (plain circles below), mDNS uses the legacy host getter below
+  API 31. Android 12+ Wi-Fi IP restrictions are handled via
+  ConnectivityManager link properties (no location permission needed).
+
 ## Build
 
 Pure Java, no Gradle. Requires JDK 17/21, Android SDK platform

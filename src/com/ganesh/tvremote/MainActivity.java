@@ -33,6 +33,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.Settings;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
@@ -767,6 +768,13 @@ public final class MainActivity extends Activity {
         });
         themeRow.addView(soundBtn);
         connPanel.addView(themeRow);
+        Button battBtn = glassBtn("🔋 Battery unrestricted (keep-alive)", 13);
+        battBtn.setBackground(glassBg(16));
+        LinearLayout.LayoutParams battLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        battLp.setMargins(0, dp(8), 0, dp(8));
+        battBtn.setLayoutParams(battLp);
+        battBtn.setOnClickListener(v -> requestBatteryExemption());
+        connPanel.addView(battBtn);
         connPanel.addView(label("Auto-connects on launch once paired (Always allow).", 12, SUB));
         root.addView(connPanel);
 
@@ -1246,6 +1254,26 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /** Ask Android to exempt this app from battery optimization so the
+     *  lifetime-connection foreground service isn't killed by OEM power
+     *  managers (Xiaomi/Oppo/Vivo/Samsung). No-op pre-API 23 (no Doze). */
+    private void requestBatteryExemption() {
+        tick();
+        try {
+            if (Build.VERSION.SDK_INT >= 23) {
+                Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+                return;
+            }
+        } catch (Throwable ignored) { }
+        try {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } catch (Throwable t) {
+            Toast.makeText(this, "In Settings > Battery, set Ganesh TV Remote to Unrestricted", Toast.LENGTH_LONG).show();
+        }
+    }
+
     private void toggleConnect() {
         if (!RemoteService.autoEnabled && !client.isConnected()) {
             Toast.makeText(this, "Turn ON the Auto-connect toggle first", Toast.LENGTH_LONG).show();
@@ -1439,6 +1467,18 @@ public final class MainActivity extends Activity {
         dlg.show();
     }
 
+    /** String.join needs API 26; manual join keeps API 21 compat. */
+    private static String joinCompat(String delim, Iterable<String> parts) {
+        StringBuilder sb = new StringBuilder();
+        boolean first = true;
+        for (String p : parts) {
+            if (!first) sb.append(delim);
+            sb.append(p);
+            first = false;
+        }
+        return sb.toString();
+    }
+
     private void refreshSchedulesTextIfChanged() {
         refreshSchedulesTextIfChanged(false);
     }
@@ -1447,7 +1487,7 @@ public final class MainActivity extends Activity {
         if (schedulesTv == null) return;
         Set<String> set = getSharedPreferences("state", MODE_PRIVATE)
                 .getStringSet("schedules", new HashSet<>());
-        String joined = String.join(";", new java.util.TreeSet<>(set));
+        String joined = joinCompat(";", new java.util.TreeSet<>(set));
         if (force || !joined.equals(lastSchedulesStr)) {
             lastSchedulesStr = joined;
             if (set.isEmpty()) {
@@ -1469,7 +1509,7 @@ public final class MainActivity extends Activity {
         if (profilesRow == null) return;
         SharedPreferences sp = getSharedPreferences("state", MODE_PRIVATE);
         Set<String> profs = sp.getStringSet("tv_profiles", new HashSet<>());
-        String joined = String.join(";", profs) + "|" + sp.getString("active_serial", "");
+        String joined = joinCompat(";", profs) + "|" + sp.getString("active_serial", "");
         if (joined.equals(lastProfilesStr)) return;
         lastProfilesStr = joined;
         profilesRow.removeAllViews();
@@ -1728,7 +1768,7 @@ public final class MainActivity extends Activity {
         if (!favStr.isEmpty()) Collections.addAll(favs, favStr.split(","));
 
         List<Map.Entry<String, String>> list = new ArrayList<>(apps.entrySet());
-        list.sort((a, b) -> {
+        Collections.sort(list, (a, b) -> {
             boolean fa = favs.contains(a.getKey());
             boolean fb = favs.contains(b.getKey());
             if (fa != fb) return fa ? -1 : 1;
@@ -1805,7 +1845,7 @@ public final class MainActivity extends Activity {
                 String fs = s.getString("fav_apps", "");
                 if (!fs.isEmpty()) Collections.addAll(f, fs.split(","));
                 if (f.contains(pkg)) f.remove(pkg); else f.add(pkg);
-                s.edit().putString("fav_apps", String.join(",", f)).apply();
+                s.edit().putString("fav_apps", joinCompat(",", f)).apply();
                 buildAppsGrid(apps);
                 return true;
             });
@@ -1865,11 +1905,7 @@ public final class MainActivity extends Activity {
                     nsd.resolveService(info, new NsdManager.ResolveListener() {
                         @Override public void onResolveFailed(NsdServiceInfo info, int errorCode) { }
                         @Override public void onServiceResolved(NsdServiceInfo resolved) {
-                            InetAddress addr = null;
-                            for (InetAddress a : resolved.getHostAddresses()) {
-                                addr = a;
-                                break;
-                            }
+                            InetAddress addr = RemoteService.firstHost(resolved);
                             if (addr != null) {
                                 final String host = addr.getHostAddress();
                                 main.post(() -> {

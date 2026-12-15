@@ -9,7 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
-import java.util.Base64;
+import android.util.Base64;
 import java.util.List;
 
 import javax.net.ssl.HostnameVerifier;
@@ -86,7 +86,7 @@ final class WsClient {
 
         byte[] nonce = new byte[16];
         random.nextBytes(nonce);
-        String key = Base64.getEncoder().encodeToString(nonce);
+        String key = Base64.encodeToString(nonce, Base64.NO_WRAP);
         String req = "GET " + path + " HTTP/1.1\r\n"
                 + "Host: " + hostPort + "\r\n"
                 + "Upgrade: websocket\r\n"

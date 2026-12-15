@@ -8,6 +8,11 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
@@ -599,16 +604,61 @@ public final class RemoteService extends Service {
         }
     }
 
-    private List<String> scanSubnet(String type) {
-        List<String> found = Collections.synchronizedList(new ArrayList<>());
-        String base = null;
+    /** NsdServiceInfo host, compat: getHostAddresses() needs API 31. */
+    static InetAddress firstHost(NsdServiceInfo r) {
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                java.util.List<InetAddress> list = r.getHostAddresses();
+                return (list == null || list.isEmpty()) ? null : list.get(0);
+            }
+        } catch (Throwable ignored) { }
+        try {
+            // Legacy singular getter, removed from API 34 stubs: use reflection.
+            Object a = r.getClass().getMethod("getHostAddress").invoke(r);
+            return a instanceof InetAddress ? (InetAddress) a : null;
+        } catch (Throwable ignored) { return null; }
+    }
+
+    /** Wi-Fi IPv4 without location permission (WifiInfo IP is restricted on Android 12+). */
+    private String wifiIpv4() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getApplicationContext()
+                    .getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                for (Network n : cm.getAllNetworks()) {
+                    NetworkCapabilities cap = cm.getNetworkCapabilities(n);
+                    if (cap != null && cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                        LinkProperties lp = cm.getLinkProperties(n);
+                        if (lp != null) {
+                            for (LinkAddress la : lp.getLinkAddresses()) {
+                                InetAddress a = la.getAddress();
+                                if (a instanceof java.net.Inet4Address && !a.isLoopbackAddress()) {
+                                    return a.getHostAddress();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) { }
         try {
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
             int ip = wm.getConnectionInfo().getIpAddress();
             if (ip != 0) {
-                base = String.format(Locale.US, "%d.%d.%d", ip & 0xff, (ip >> 8) & 0xff, (ip >> 16) & 0xff);
+                return String.format(Locale.US, "%d.%d.%d.%d", ip & 0xff, (ip >> 8) & 0xff,
+                        (ip >> 16) & 0xff, (ip >> 24) & 0xff);
             }
         } catch (Throwable ignored) { }
+        return null;
+    }
+
+    private List<String> scanSubnet(String type) {
+        List<String> found = Collections.synchronizedList(new ArrayList<>());
+        String base = null;
+        String v4 = wifiIpv4();
+        if (v4 != null && v4.contains(".")) {
+            base = v4.substring(0, v4.lastIndexOf('.'));
+        }
         if (base == null) return found;
         final int port = defaultPort(type);
         ExecutorService pool = Executors.newFixedThreadPool(32);
@@ -687,11 +737,11 @@ public final class RemoteService extends Service {
                         nsdRef.resolveService(info, new NsdManager.ResolveListener() {
                             @Override public void onResolveFailed(NsdServiceInfo i, int e) { }
                             @Override public void onServiceResolved(NsdServiceInfo r) {
-                                for (InetAddress a : r.getHostAddresses()) {
+                                InetAddress a = firstHost(r);
+                                if (a != null) {
                                     synchronized (results) {
                                         results.add(new String[]{a.getHostAddress(), String.valueOf(r.getPort())});
                                     }
-                                    break;
                                 }
                                 latch.countDown();
                             }
@@ -708,8 +758,8 @@ public final class RemoteService extends Service {
                 if (lock != null && lock.isHeld()) lock.release();
             } catch (Throwable ignored) { }
         }
-        // stable order: port 5555 first
-        results.sort((a, b) -> {
+        // stable order: port 5555 first (Collections.sort: List.sort needs API 24)
+        Collections.sort(results, (a, b) -> {
             boolean a5555 = "5555".equals(a[1]);
             boolean b5555 = "5555".equals(b[1]);
             return a5555 == b5555 ? 0 : (a5555 ? -1 : 1);

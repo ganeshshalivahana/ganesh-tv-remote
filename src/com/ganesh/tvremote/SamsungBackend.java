@@ -66,8 +66,8 @@ final class SamsungBackend implements TvBackend {
             c.disconnect();
         } catch (Throwable ignored) { }
 
-        String appName = java.util.Base64.getEncoder()
-                .encodeToString("GaneshTVRemote".getBytes(StandardCharsets.UTF_8));
+        String appName = android.util.Base64.encodeToString(
+                "GaneshTVRemote".getBytes(StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
         String url = "wss://" + host + ":8001/api/v2/channels/samsung.remote.control?name=" + appName
                 + (token.isEmpty() ? "" : "&token=" + token);
         ws = new WsClient();

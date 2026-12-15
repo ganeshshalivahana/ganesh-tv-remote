@@ -16,7 +16,8 @@
     <application
         android:debuggable="false"
         android:label="Ganesh TV Remote"
-        android:icon="@drawable/ic_launcher"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:supportsRtl="true"
         android:allowBackup="false"
@@ -52,7 +53,7 @@
             android:name=".RemoteTileService"
             android:exported="true"
             android:label="TV Power"
-            android:icon="@drawable/ic_launcher"
+            android:icon="@mipmap/ic_launcher"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
