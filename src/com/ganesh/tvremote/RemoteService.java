@@ -399,6 +399,17 @@ public final class RemoteService extends Service {
             if (tryOne(ep[0], Integer.parseInt(ep[1]))) return key;
             if (!running) return null;
         }
+
+        // Fallback for phones whose NSD/mDNS stack drops _adb._tcp resolves
+        // (observed on Samsung Android 12): sweep the subnet for port 5555.
+        // tryOne verifies the TV serial, so a wrong host can't be adopted.
+        setState("Scanning Wi-Fi for TV\u2026");
+        for (String host : scanSubnet("adb")) {
+            try {
+                if (tryOne(host, 5555)) return host + ":5555";
+            } catch (Throwable ignored) { }
+            if (!running) return null;
+        }
         return null;
     }
 
@@ -604,10 +615,12 @@ public final class RemoteService extends Service {
         }
     }
 
-    /** NsdServiceInfo host, compat: getHostAddresses() needs API 31. */
+    /** NsdServiceInfo host, compat: getHostAddresses() needs API 34
+     *  (added in Android 14; absent on API 31-33 — verified crash on a
+     *  Galaxy A21s/API 31 with a >=31 guard). Older: reflective legacy getter. */
     static InetAddress firstHost(NsdServiceInfo r) {
         try {
-            if (Build.VERSION.SDK_INT >= 31) {
+            if (Build.VERSION.SDK_INT >= 34) {
                 java.util.List<InetAddress> list = r.getHostAddresses();
                 return (list == null || list.isEmpty()) ? null : list.get(0);
             }
@@ -652,6 +665,20 @@ public final class RemoteService extends Service {
         return null;
     }
 
+    private Network wifiNetwork() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getApplicationContext()
+                    .getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                for (Network n : cm.getAllNetworks()) {
+                    NetworkCapabilities cap = cm.getNetworkCapabilities(n);
+                    if (cap != null && cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return n;
+                }
+            }
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
     private List<String> scanSubnet(String type) {
         List<String> found = Collections.synchronizedList(new ArrayList<>());
         String base = null;
@@ -661,12 +688,14 @@ public final class RemoteService extends Service {
         }
         if (base == null) return found;
         final int port = defaultPort(type);
+        final Network wifiNet = wifiNetwork();
         ExecutorService pool = Executors.newFixedThreadPool(32);
         java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(254);
         for (int i = 1; i <= 254; i++) {
             final String host = base + "." + i;
             pool.execute(() -> {
                 try (Socket sock = new Socket()) {
+                    try { if (wifiNet != null) wifiNet.bindSocket(sock); } catch (Throwable ignored) { }
                     sock.connect(new InetSocketAddress(host, port), 400);
                     found.add(host);
                 } catch (Throwable ignored) { }
