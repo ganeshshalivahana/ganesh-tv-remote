@@ -144,7 +144,10 @@ final class AdbClient {
     private static final int[] EV_KEY_ANDROID = {
             3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
             19, 20, 21, 22, 23, 24, 25, 26, 66, 82, 85, 86, 87, 88, 89, 90,
-            164, 166, 167, 172
+            164, 166, 167, 172,
+            29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41,
+            42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
+            59, 62, 55, 56, 69, 70, 76, 73, 74, 75, 71, 72, 68
     };
     private static final String[] EV_KEY_NAMES = {
             "HOME", "BACK", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
@@ -152,7 +155,12 @@ final class AdbClient {
             "VOLUME_UP", "VOLUME_DOWN", "POWER", "ENTER", "MENU",
             "MEDIA_PLAY_PAUSE", "MEDIA_STOP", "MEDIA_NEXT", "MEDIA_PREVIOUS",
             "MEDIA_REWIND", "MEDIA_FAST_FORWARD",
-            "VOLUME_MUTE", "CHANNEL_UP", "CHANNEL_DOWN", "GUIDE"
+            "VOLUME_MUTE", "CHANNEL_UP", "CHANNEL_DOWN", "GUIDE",
+            "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+            "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+            "SHIFT_LEFT", "SPACE", "COMMA", "PERIOD", "MINUS", "EQUALS",
+            "SLASH", "BACKSLASH", "SEMICOLON", "APOSTROPHE",
+            "LEFT_BRACKET", "RIGHT_BRACKET", "GRAVE"
     };
 
     private volatile boolean fastKeysReady = false;
@@ -1279,8 +1287,75 @@ final class AdbClient {
     }
 
     void text(String text) {
+        Map<Integer, Integer> m = evdevMap;
+        if (fastKeysReady && m != null) {
+            String line = buildTypedLine(text, m);
+            if (line != null) {
+                sendLine(line);
+                return;
+            }
+        }
         String escaped = text.replace("\\", "\\\\").replace("'", "'\\''").replace("\n", " ");
         sendLine("input text '" + escaped + "'");
+    }
+
+    /** Whole string typed as daemon key events in ONE shell line
+     *  (typ. ~50 ms) instead of JVM `input text` fork (~1 s on TV).
+     *  Returns null if any char/shift is unmappable (caller falls back). */
+    private String buildTypedLine(String text, Map<Integer, Integer> m) {
+        Integer shiftEv = m.get(59); // SHIFT_LEFT
+        StringBuilder sb = new StringBuilder("exec 3<>").append(EV_FIFO).append("; ");
+        boolean any = false;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            Integer ev = null;
+            boolean shift = false;
+            if (c >= 'a' && c <= 'z') ev = m.get(29 + (c - 'a'));
+            else if (c >= 'A' && c <= 'Z') { ev = m.get(29 + (c - 'A')); shift = true; }
+            else if (c >= '0' && c <= '9') ev = m.get(c == '0' ? 7 : 7 + (c - '0'));
+            else if (c == ' ' || c == '\n') ev = m.get(62);
+            else if (c == ',') ev = m.get(55);
+            else if (c == '.') ev = m.get(56);
+            else if (c == '-') ev = m.get(69);
+            else if (c == '=') ev = m.get(70);
+            else if (c == '/') ev = m.get(76);
+            else if (c == '\\') ev = m.get(73);
+            else if (c == ';') ev = m.get(74);
+            else if (c == '\'') ev = m.get(75);
+            else if (c == '[') ev = m.get(71);
+            else if (c == ']') ev = m.get(72);
+            else if (c == '`') ev = m.get(68);
+            else if (c == '_') { ev = m.get(69); shift = true; }
+            else if (c == '+') { ev = m.get(70); shift = true; }
+            else if (c == '!') { ev = m.get(8); shift = true; }
+            else if (c == '@') { ev = m.get(9); shift = true; }
+            else if (c == '#') { ev = m.get(10); shift = true; }
+            else if (c == '$') { ev = m.get(11); shift = true; }
+            else if (c == '%') { ev = m.get(12); shift = true; }
+            else if (c == '^') { ev = m.get(13); shift = true; }
+            else if (c == '&') { ev = m.get(14); shift = true; }
+            else if (c == '*') { ev = m.get(15); shift = true; }
+            else if (c == '(') { ev = m.get(16); shift = true; }
+            else if (c == ')') { ev = m.get(7); shift = true; }
+            else if (c == ':') { ev = m.get(74); shift = true; }
+            else if (c == '"') { ev = m.get(75); shift = true; }
+            else if (c == '<') { ev = m.get(55); shift = true; }
+            else if (c == '>') { ev = m.get(56); shift = true; }
+            else if (c == '?') { ev = m.get(76); shift = true; }
+            else if (c == '{') { ev = m.get(71); shift = true; }
+            else if (c == '}') { ev = m.get(72); shift = true; }
+            else if (c == '|') { ev = m.get(73); shift = true; }
+            else if (c == '~') { ev = m.get(68); shift = true; }
+            if (ev == null) return null;
+            if (shift && shiftEv == null) return null;
+            if (shift) sb.append("echo D ").append(shiftEv).append(" >&3; ");
+            sb.append("echo ").append(ev).append(" >&3; ");
+            if (shift) sb.append("echo U ").append(shiftEv).append(" >&3; ");
+            any = true;
+        }
+        if (!any) return null;
+        sb.append("exec 3>&-");
+        return sb.toString();
     }
 
     void launchPackage(String pkg, String category) {

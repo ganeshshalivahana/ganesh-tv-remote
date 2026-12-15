@@ -15,7 +15,7 @@ import android.view.View;
 final class MousePadView extends View {
 
     interface Listener {
-        void onMouseMove(int dxPx, int dyPx);
+        void onMouseMove(float dxPx, float dyPx);
         void onTap(float nx, float ny, boolean longPress);
         void onDragEnd(float nx1, float ny1, float nx2, float ny2);
     }
@@ -88,14 +88,16 @@ final class MousePadView extends View {
                 if (idx < 0) return true;
                 float x = e.getX(idx);
                 float y = e.getY(idx);
-                int dx = Math.round(x - lastX);
-                int dy = Math.round(y - lastY);
+                // Float deltas: rounding per-event here would lose slow-drag
+                // movement (sub-pixel steps rounding to 0 forever).
+                float dx = x - lastX;
+                float dy = y - lastY;
                 lastX = x;
                 lastY = y;
                 fingerX = x;
                 fingerY = y;
                 if (Math.hypot(x - downX, y - downY) > 18f) moved = true;
-                if (listener != null && (dx != 0 || dy != 0)) {
+                if (listener != null && (dx != 0f || dy != 0f)) {
                     listener.onMouseMove(dx, dy);
                 }
                 invalidate();

@@ -126,17 +126,17 @@ public final class MainActivity extends Activity {
     private Button dpadModeBtn;
     private Button touchModeBtn;
     private Button mouseModeBtn;
-    private int mousePendDx = 0;
-    private int mousePendDy = 0;
+    private float mousePendDx = 0f;
+    private float mousePendDy = 0f;
     private boolean mouseFlushPosted = false;
     private final Runnable mouseFlushRunnable = this::flushMouseNow;
 
     private void flushMouseNow() {
         mouseFlushPosted = false;
-        int dx = Math.round(mousePendDx * 0.9f);
-        int dy = Math.round(mousePendDy * 0.9f);
-        mousePendDx = 0;
-        mousePendDy = 0;
+        int dx = (int) mousePendDx;
+        int dy = (int) mousePendDy;
+        mousePendDx -= dx;
+        mousePendDy -= dy;
         if (dx != 0 || dy != 0) client.mouseMove(dx, dy);
     }
     private LinearLayout appsGrid;
@@ -897,10 +897,10 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams mpLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220));
         mousePadView.setLayoutParams(mpLp);
         mousePadView.setListener(new MousePadView.Listener() {
-            @Override public void onMouseMove(int dxPx, int dyPx) {
+            @Override public void onMouseMove(float dxPx, float dyPx) {
                 if (!client.isMouseReady()) return;
-                mousePendDx += dxPx;
-                mousePendDy += dyPx;
+                mousePendDx += dxPx * 0.9f;
+                mousePendDy += dyPx * 0.9f;
                 if (Math.abs(mousePendDx) + Math.abs(mousePendDy) >= 80) {
                     // Fast flick: flush immediately, don't wait for timer.
                     main.removeCallbacks(mouseFlushRunnable);

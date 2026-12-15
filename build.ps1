@@ -46,7 +46,7 @@ if (Test-Path "assets\evinjectd") { $assetArgs = @("-A", "assets") }
 
 & "$BT\aapt2.exe" link -o build\linked.apk -I "$JAR" --manifest AndroidManifest.xml `
     --java build\gen --min-sdk-version 21 --target-sdk-version 34 `
-    --version-code 14 --version-name "2.5.2" @assetArgs build\res.zip
+    --version-code 15 --version-name "2.6.0" @assetArgs build\res.zip
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 $javaFiles = Get-ChildItem -Recurse -Path src, build\gen -Filter "*.java" | Select-Object -ExpandProperty FullName

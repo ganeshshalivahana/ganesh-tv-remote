@@ -95,17 +95,24 @@ static void ev_tap(uint16_t code) {
 /* ---- virtual mouse (uinput) for the phone mouse-pad ---- */
 static int mouse_fd = -1;
 
+static int mouse_abs_ok = 0;
+
 static int create_mouse(void) {
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (fd < 0) return -1;
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
     ioctl(fd, UI_SET_EVBIT, EV_REL);
+    ioctl(fd, UI_SET_EVBIT, EV_ABS);
     ioctl(fd, UI_SET_KEYBIT, BTN_LEFT);
     ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT);
     ioctl(fd, UI_SET_RELBIT, REL_X);
     ioctl(fd, UI_SET_RELBIT, REL_Y);
     ioctl(fd, UI_SET_RELBIT, REL_WHEEL);
     ioctl(fd, UI_SET_RELBIT, REL_HWHEEL);
+    int abs_ok = 0;
+    if (ioctl(fd, UI_SET_ABSBIT, ABS_X) == 0 && ioctl(fd, UI_SET_ABSBIT, ABS_Y) == 0) {
+        abs_ok = 1;
+    }
     struct uinput_user_dev u;
     memset(&u, 0, sizeof(u));
     snprintf(u.name, sizeof(u.name), "GaneshTVRemote Mouse");
@@ -113,8 +120,11 @@ static int create_mouse(void) {
     u.id.vendor = 0x1234;
     u.id.product = 0x0001;
     u.id.version = 1;
+    u.absmax[ABS_X] = 1279;
+    u.absmax[ABS_Y] = 719;
     if (write(fd, &u, sizeof(u)) != (ssize_t)sizeof(u)) { close(fd); return -1; }
     if (ioctl(fd, UI_DEV_CREATE) < 0) { close(fd); return -1; }
+    mouse_abs_ok = abs_ok;
     return fd;
 }
 
@@ -129,11 +139,48 @@ static void mouse_write(const uint8_t *buf, int len) {
 }
 
 static void mouse_move(int dx, int dy) {
+    /* Pace large deltas as <=12px chunks ~2ms apart: one huge REL event
+     * makes Android's pointer acceleration overshoot wildly. */
+    int adx = dx < 0 ? -dx : dx;
+    int ady = dy < 0 ? -dy : dy;
+    int steps = adx > ady ? adx : ady;
+    steps = (steps + 11) / 12;
+    if (steps < 1) steps = 1;
+    int prevx = 0, prevy = 0;
+    for (int i = 1; i <= steps; i++) {
+        int cx = (int)((long)dx * i / steps) - prevx;
+        int cy = (int)((long)dy * i / steps) - prevy;
+        prevx += cx;
+        prevy += cy;
+        uint8_t buf[48];
+        put_event(buf, EV_REL, REL_X, cx);
+        put_event(buf + 16, EV_REL, REL_Y, cy);
+        put_event(buf + 32, EV_SYN, 0, 0);
+        mouse_write(buf, 48);
+        if (i < steps) usleep(2000);
+    }
+}
+
+static void mouse_abs(int x, int y) {
     uint8_t buf[48];
-    put_event(buf, EV_REL, REL_X, dx);
-    put_event(buf + 16, EV_REL, REL_Y, dy);
+    put_event(buf, EV_ABS, ABS_X, x);
+    put_event(buf + 16, EV_ABS, ABS_Y, y);
     put_event(buf + 32, EV_SYN, 0, 0);
     mouse_write(buf, 48);
+}
+
+static void mouse_down(uint16_t btn) {
+    uint8_t buf[32];
+    put_event(buf, EV_KEY, btn, 1);
+    put_event(buf + 16, EV_SYN, 0, 0);
+    mouse_write(buf, 32);
+}
+
+static void mouse_up(uint16_t btn) {
+    uint8_t buf[32];
+    put_event(buf, EV_KEY, btn, 0);
+    put_event(buf + 16, EV_SYN, 0, 0);
+    mouse_write(buf, 32);
 }
 
 static void mouse_click(uint16_t btn) {
@@ -156,6 +203,20 @@ static void handle_line(const char *line) {
     char cmd = 0;
     int code = -1, ms = 0;
     /* Mouse-pad commands (single letter, no evdev keycode involved). */
+    if (line[0] == 'A') {
+        int x = 0, y = 0;
+        if (sscanf(line + 1, "%d %d", &x, &y) == 2) mouse_abs(x, y);
+        return;
+    }
+    if (line[0] == 'P') {
+        int x = 0, y = 0;
+        if (sscanf(line + 1, "%d %d", &x, &y) == 2) {
+            mouse_abs(x, y);
+            mouse_down(BTN_LEFT);
+        }
+        return;
+    }
+    if (line[0] == 'E') { mouse_up(BTN_LEFT); return; }
     if (line[0] == 'M') {
         int dx = 0, dy = 0;
         if (sscanf(line + 1, "%d %d", &dx, &dy) == 2) mouse_move(dx, dy);
@@ -262,8 +323,11 @@ static int run_daemon(const char *node, const char *fifo,
         write_file(nodefile, buf);
     }
 
-    /* Best-effort virtual mouse; phone checks EV_MOUSEFILE for "ok". */
+    /* Best-effort virtual mouse; phone checks EV_MOUSEFILE for "ok".
+     * (ABS axes are set up above but Android 10's CursorInputMapper ignores
+     * them for mouse-class devices — verified on-TV — so abs is not advertised.) */
     mouse_fd = create_mouse();
+    (void)mouse_abs_ok;
     write_file(EV_MOUSEFILE, mouse_fd >= 0 ? "ok\n" : "fail\n");
 
     char rbuf[512];
