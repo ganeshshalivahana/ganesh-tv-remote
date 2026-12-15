@@ -47,6 +47,15 @@ final class MousePadView extends View {
         listener = l;
     }
 
+    private void invalidateFinger(float px, float py) {
+        int r = 32; // 26px circle + stroke
+        int l = (int) Math.min(px, fingerX) - r;
+        int t = (int) Math.min(py, fingerY) - r;
+        int rr = (int) Math.max(px, fingerX) + r;
+        int b = (int) Math.max(py, fingerY) + r;
+        invalidate(Math.max(0, l), Math.max(0, t), Math.min(getWidth(), rr), Math.min(getHeight(), b));
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
@@ -86,6 +95,7 @@ final class MousePadView extends View {
             case MotionEvent.ACTION_MOVE: {
                 int idx = e.findPointerIndex(downPtr);
                 if (idx < 0) return true;
+                float prevFingerX = fingerX, prevFingerY = fingerY;
                 float x = e.getX(idx);
                 float y = e.getY(idx);
                 // Float deltas: rounding per-event here would lose slow-drag
@@ -100,7 +110,7 @@ final class MousePadView extends View {
                 if (listener != null && (dx != 0f || dy != 0f)) {
                     listener.onMouseMove(dx, dy);
                 }
-                invalidate();
+                invalidateFinger(prevFingerX, prevFingerY);
                 return true;
             }
             case MotionEvent.ACTION_UP: {

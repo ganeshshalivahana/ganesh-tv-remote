@@ -12,8 +12,10 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.BlurMaskFilter;
+import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Shader;
+import android.graphics.Paint;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -128,11 +130,8 @@ public final class MainActivity extends Activity {
     private Button mouseModeBtn;
     private float mousePendDx = 0f;
     private float mousePendDy = 0f;
-    private boolean mouseFlushPosted = false;
-    private final Runnable mouseFlushRunnable = this::flushMouseNow;
 
     private void flushMouseNow() {
-        mouseFlushPosted = false;
         int dx = (int) mousePendDx;
         int dy = (int) mousePendDy;
         mousePendDx -= dx;
@@ -153,6 +152,22 @@ public final class MainActivity extends Activity {
     private SpeechRecognizer recognizer;
     private ToneGenerator toneGen;
     private long lastTickMs = 0;
+    // Cached hot-path services/effects: getSystemService + effect/enum
+    // allocation per key tick was pure main-thread churn.
+    private float density = 1f;
+    private Vibrator vibrator;
+    private VibrationEffect tickEffect;
+    private static final OvershootInterpolator OVER_22 = new OvershootInterpolator(2.2f);
+    private static final OvershootInterpolator OVER_2 = new OvershootInterpolator(2f);
+    private static final long[] TICK_PATTERN = {0, 10};
+    // statusPoll dedupe: setText/setBackground every 2 s even when nothing
+    // changed forced redundant measure/layout passes.
+    private String lastStatusText = null;
+    private int lastStatusColor = Integer.MIN_VALUE;
+    private String lastConnectBtnText = null;
+    private final java.util.concurrent.ExecutorService decodeExec =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private Bitmap lastShotBmp = null;
     private ValueAnimator okPulse;
     private boolean wasConnected = false;
     private boolean liveOn = false;
@@ -173,7 +188,7 @@ public final class MainActivity extends Activity {
             float dy = Math.max(-1f, Math.min(1f, gy / 9.8f)) * dp(14);
             if (Math.abs(dx - lastX) < 2.5f && Math.abs(dy - lastY) < 2.5f) return;
             long now = System.currentTimeMillis();
-            if (now - lastTiltMs < 33) return; // ~30 Hz max: blur re-render cost
+            if (now - lastTiltMs < 50) return; // 20 Hz: parallax is subtle; cheaper composites
             lastTiltMs = now;
             lastX = dx;
             lastY = dy;
@@ -190,18 +205,53 @@ public final class MainActivity extends Activity {
         if (sleepStatusTv != null) sleepStatusTv.setText("Sleep timer: off");
         Toast.makeText(this, "TV turned off (sleep timer)", Toast.LENGTH_LONG).show();
     };
+    private final java.util.concurrent.atomic.AtomicBoolean decodeBusy =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    /** Decodes a screencap PNG downsampled to the preview width (full-res
+     *  1080p decode for a ~350dp view wasted ~90% of the pixels + GC). */
+    private Bitmap decodeDownsampled(byte[] data) {
+        try {
+            int targetW = shotView != null ? shotView.getWidth() : 0;
+            if (targetW <= 0) targetW = getResources().getDisplayMetrics().widthPixels;
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
+            int sample = 1;
+            while (bounds.outWidth / (sample * 2) >= targetW && sample < 32) sample *= 2;
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inSampleSize = sample;
+            return BitmapFactory.decodeByteArray(data, 0, data.length, o);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** Main-thread only: installs a new preview bitmap, recycles the old. */
+    private void showShotBitmap(Bitmap bmp) {
+        if (shotView != null) shotView.setImageBitmap(bmp);
+        Bitmap old = lastShotBmp;
+        lastShotBmp = bmp;
+        if (old != null && old != bmp) {
+            try { old.recycle(); } catch (Throwable ignored) { }
+        }
+    }
+
     private final Runnable liveLoop = new Runnable() {
         @Override public void run() {
             if (!liveOn) return;
             client.execAsync("exec:screencap -p", (data, err) -> {
-                if (data != null) {
-                    // Decode off the UI thread (PNG decode ~20-50 ms).
-                    new Thread(() -> {
-                        Bitmap bmp = BitmapFactory.decodeByteArray(data, 0, data.length);
-                        if (bmp != null) {
-                            main.post(() -> { if (shotView != null) shotView.setImageBitmap(bmp); });
+                if (data != null && decodeBusy.compareAndSet(false, true)) {
+                    // Single serialized decode worker; if a prior frame is
+                    // still decoding, drop this one (preview is periodic).
+                    decodeExec.execute(() -> {
+                        try {
+                            Bitmap bmp = decodeDownsampled(data);
+                            if (bmp != null) main.post(() -> showShotBitmap(bmp));
+                        } finally {
+                            decodeBusy.set(false);
                         }
-                    }).start();
+                    });
                 }
                 if (liveOn) main.postDelayed(this, 1800);
             });
@@ -214,7 +264,11 @@ public final class MainActivity extends Activity {
             if (s != null) {
                 setStatus(s, conn ? GREEN : GREY);
                 if (connectBtn != null) {
-                    connectBtn.setText(conn ? "Disconnect" : ((!RemoteService.autoEnabled || RemoteService.manualOff) ? "Connect" : "Connecting…"));
+                    String bt = conn ? "Disconnect" : ((!RemoteService.autoEnabled || RemoteService.manualOff) ? "Connect" : "Connecting…");
+                    if (!bt.equals(lastConnectBtnText)) {
+                        lastConnectBtnText = bt;
+                        connectBtn.setText(bt);
+                    }
                 }
             }
             if (autoSwitch != null && autoSwitch.isChecked() != RemoteService.autoEnabled) {
@@ -241,6 +295,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        density = getResources().getDisplayMetrics().density;
         SharedPreferences sp0 = getSharedPreferences("state", MODE_PRIVATE);
         int ti = sp0.getInt("theme_idx", 0);
         theme = THEMES[Math.max(0, Math.min(THEMES.length - 1, ti))];
@@ -296,6 +351,12 @@ public final class MainActivity extends Activity {
         main.removeCallbacks(statusPoll);
         main.removeCallbacks(liveLoop);
         main.removeCallbacks(sleepRunnable);
+        try { decodeExec.shutdownNow(); } catch (Throwable ignored) { }
+        try { iconExec.shutdownNow(); } catch (Throwable ignored) { }
+        if (lastShotBmp != null) {
+            try { lastShotBmp.recycle(); } catch (Throwable ignored) { }
+            lastShotBmp = null;
+        }
         stopOkPulse();
         try { if (recognizer != null) recognizer.destroy(); } catch (Throwable ignored) { }
         try { if (toneGen != null) toneGen.release(); } catch (Throwable ignored) { }
@@ -354,7 +415,7 @@ public final class MainActivity extends Activity {
     // ------------------------------------------------------------------ helpers
 
     private int dp(int v) {
-        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+        return (int) (v * density + 0.5f);
     }
 
     private GradientDrawable roundedFill(int color, int radiusDp) {
@@ -386,15 +447,58 @@ public final class MainActivity extends Activity {
         return g;
     }
 
+    /** Soft-edged filled circle rasterised once (see blob comment in buildUi). */
+    private Drawable blurredCircle(int color, int sizePx) {
+        try {
+            Bitmap bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setColor(color);
+            p.setMaskFilter(new BlurMaskFilter(dp(24), BlurMaskFilter.Blur.NORMAL));
+            float r = Math.max(1f, sizePx / 2f - dp(26));
+            new Canvas(bmp).drawCircle(sizePx / 2f, sizePx / 2f, r, p);
+            // Background fills the view's fixed bounds, so bitmap density
+            // scaling cannot distort it (square bitmap -> square view).
+            return new BitmapDrawable(getResources(), bmp);
+        } catch (Throwable t) {
+            return circleBg(color);
+        }
+    }
+
+    private Vibrator vibrator() {
+        Vibrator v = vibrator;
+        if (v == null) {
+            try { vibrator = v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE); }
+            catch (Throwable ignored) { }
+        }
+        return v;
+    }
+
     private void buzz(long[] pattern) {
         try {
-            Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            Vibrator v = vibrator();
             if (v != null && v.hasVibrator()) {
                 if (Build.VERSION.SDK_INT >= 26) {
                     v.vibrate(VibrationEffect.createWaveform(pattern, -1));
                 } else {
                     v.vibrate(pattern, -1);
                 }
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    /** Hot-path tick: cached service + cached one-shot effect, no allocs. */
+    private void buzzTick() {
+        try {
+            Vibrator v = vibrator();
+            if (v == null || !v.hasVibrator()) return;
+            if (Build.VERSION.SDK_INT >= 26) {
+                VibrationEffect fx = tickEffect;
+                if (fx == null) {
+                    tickEffect = fx = VibrationEffect.createOneShot(10, VibrationEffect.DEFAULT_AMPLITUDE);
+                }
+                v.vibrate(fx);
+            } else {
+                v.vibrate(TICK_PATTERN, -1);
             }
         } catch (Throwable ignored) { }
     }
@@ -413,7 +517,7 @@ public final class MainActivity extends Activity {
         long now = System.currentTimeMillis();
         if (now - lastTickMs < 45) return;
         lastTickMs = now;
-        buzz(new long[]{0, 10});
+        buzzTick();
         playTick(1);
     }
 
@@ -429,7 +533,7 @@ public final class MainActivity extends Activity {
                 view.animate().scaleX(0.94f).scaleY(0.94f).setDuration(80).start();
             } else if (ev.getAction() == MotionEvent.ACTION_UP || ev.getAction() == MotionEvent.ACTION_CANCEL) {
                 view.animate().scaleX(1f).scaleY(1f).setDuration(220)
-                        .setInterpolator(new OvershootInterpolator(2.2f)).start();
+                        .setInterpolator(OVER_22).start();
             }
             return false;
         });
@@ -502,14 +606,14 @@ public final class MainActivity extends Activity {
                 repeater[0] = new Runnable() {
                     @Override public void run() {
                         action.run();
-                        main.postDelayed(this, 180);
+                        main.postDelayed(this, 120);
                     }
                 };
-                main.postDelayed(repeater[0], 450);
+                main.postDelayed(repeater[0], 400);
                 return true;
             } else if (ev.getAction() == MotionEvent.ACTION_UP || ev.getAction() == MotionEvent.ACTION_CANCEL) {
                 view.animate().scaleX(1f).scaleY(1f).setDuration(200)
-                        .setInterpolator(new OvershootInterpolator(2f)).start();
+                        .setInterpolator(OVER_2).start();
                 if (repeater[0] != null) main.removeCallbacks(repeater[0]);
                 return true;
             }
@@ -551,17 +655,16 @@ public final class MainActivity extends Activity {
 
         blob1 = new View(this);
         blob2 = new View(this);
-        blob1.setBackground(circleBg(theme.blobA));
-        blob2.setBackground(circleBg(theme.blobB));
+        // Pre-blurred bitmaps (one-time software raster) instead of a live
+        // RenderEffect blur: the GPU re-blurred these layers on every
+        // scroll/tilt composite (~15 ms/frame on low-end GPUs, the main
+        // cause of scroll jank). Static bitmaps composite for free and
+        // look identical on every API level (pre-31 previously got hard
+        // circles).
+        blob1.setBackground(blurredCircle(theme.blobA, dp(240)));
+        blob2.setBackground(blurredCircle(theme.blobB, dp(260)));
         blob1.setAlpha(0.35f);
         blob2.setAlpha(0.30f);
-        if (Build.VERSION.SDK_INT >= 31) {
-            try {
-                android.graphics.RenderEffect blur = android.graphics.RenderEffect.createBlurEffect(45f, 45f, Shader.TileMode.CLAMP);
-                blob1.setRenderEffect(blur);
-                blob2.setRenderEffect(blur);
-            } catch (Throwable ignored) { }
-        }
         FrameLayout.LayoutParams lp1 = new FrameLayout.LayoutParams(dp(240), dp(240));
         lp1.gravity = Gravity.TOP | Gravity.END;
         lp1.setMargins(0, dp(-60), dp(-70), 0);
@@ -901,14 +1004,12 @@ public final class MainActivity extends Activity {
                 if (!client.isMouseReady()) return;
                 mousePendDx += dxPx * 0.9f;
                 mousePendDy += dyPx * 0.9f;
-                if (Math.abs(mousePendDx) + Math.abs(mousePendDy) >= 80) {
-                    // Fast flick: flush immediately, don't wait for timer.
-                    main.removeCallbacks(mouseFlushRunnable);
-                    flushMouseNow();
-                } else if (!mouseFlushPosted) {
-                    mouseFlushPosted = true;
-                    main.postDelayed(mouseFlushRunnable, 10);
-                }
+                // Flush straight into the shell writer queue (it drains
+                // queued lines into single packets, which is the right
+                // coalescing point). The old 10 ms Handler delay added
+                // visible cursor latency to every move event. Fractional
+                // remainders stay in mousePend* for slow drags.
+                flushMouseNow();
             }
             @Override public void onTap(float nx, float ny, boolean longPress) {
                 tick();
@@ -1244,6 +1345,9 @@ public final class MainActivity extends Activity {
     // ------------------------------------------------------------------ actions
 
     private void setStatus(String text, int color) {
+        if (text != null && text.equals(lastStatusText) && color == lastStatusColor) return;
+        lastStatusText = text;
+        lastStatusColor = color;
         if (statusTv != null) {
             statusTv.setText(text);
             statusTv.setTextColor(color);
@@ -1328,17 +1432,17 @@ public final class MainActivity extends Activity {
                 setStatus("Screenshot failed: " + err, Color.RED);
                 return;
             }
-            new Thread(() -> {
-                Bitmap bmp = BitmapFactory.decodeByteArray(data, 0, data.length);
+            decodeExec.execute(() -> {
+                Bitmap bmp = decodeDownsampled(data);
                 main.post(() -> {
                     if (bmp != null) {
-                        shotView.setImageBitmap(bmp);
+                        showShotBitmap(bmp);
                         setStatus("Connected — screenshot received", GREEN);
                     } else {
                         setStatus("Screenshot received but could not decode", Color.RED);
                     }
                 });
-            }).start();
+            });
         });
     }
 
@@ -1705,17 +1809,22 @@ public final class MainActivity extends Activity {
         return new File(dir, pkg.replaceAll("[^A-Za-z0-9_.]", "_") + ".png");
     }
 
+    // 2 workers: pulling whole APKs (up to 45 MB each) on 4 threads
+    // saturated the TV's CPU/disk and starved key injection during the
+    // icon sweep. 2 keeps the sweep quick without the contention.
     private final java.util.concurrent.ExecutorService iconExec =
-            java.util.concurrent.Executors.newFixedThreadPool(4);
+            java.util.concurrent.Executors.newFixedThreadPool(2);
 
     private void fetchMissingIcons(List<String> pkgs) {
         // Parallel per-icon fetch (was: sequential chain with 3 fresh
         // reconnects per icon on the single exec thread). One combined
         // pm-path+stat exec, one sync pull, decode off the UI thread.
+        // The cache exists() check runs INSIDE the worker (filesystem
+        // stat on the UI thread per app during grid build = jank).
         for (String pkg : pkgs) {
-            if (iconCacheFile(pkg).exists()) continue;
             iconExec.execute(() -> {
                 try {
+                    if (iconCacheFile(pkg).exists()) return;
                     if (!client.isConnected()) return;
                     String out = client.shell("p=$(pm path " + pkg + " | head -1 | cut -d: -f2); echo PATH:$p; stat -c %s $p 2>/dev/null");
                     String apkPath = "";
@@ -1815,8 +1924,18 @@ public final class MainActivity extends Activity {
             appIconViews.put(pkg, avatarImg);
             File cached = iconCacheFile(pkg);
             if (cached.exists()) {
-                Bitmap bmp = BitmapFactory.decodeFile(cached.getAbsolutePath());
-                if (bmp != null) avatarImg.setImageBitmap(bmp);
+                // Decode off the UI thread: buildAppsGrid runs on the main
+                // thread and a decode-per-tile stall froze scrolling here.
+                final String cachedPath = cached.getAbsolutePath();
+                iconExec.execute(() -> {
+                    Bitmap bmp = BitmapFactory.decodeFile(cachedPath);
+                    if (bmp == null) return;
+                    main.post(() -> {
+                        ImageView iv = appIconViews.get(pkg);
+                        if (iv != null) iv.setImageBitmap(bmp);
+                        else try { bmp.recycle(); } catch (Throwable ignored) { }
+                    });
+                });
             }
             tile.addView(avatarBox);
 

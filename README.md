@@ -29,6 +29,17 @@ implemented against their public protocols and verified against local mocks.
   directly to the device — a key costs ~1–2 ms on the TV instead of forking
   the JVM `input` command (~1 s on low-RAM TVs). Mapping comes from the TV's
   own `.kl` keylayout. Any failure falls back to `input keyevent`.
+- **No reconnect churn (v2.7.0 perf pass)**: the daemon health check used
+  to tear down and re-handshake the whole ADB connection every 20 s
+  heartbeat (dropping queued keys each time). Probes, health checks and
+  execs now all run on the live demultiplexed connection; the health
+  check runs at most every 5 min, off-thread (daemon crashes already
+  self-heal via the on-TV supervisor in ~1 s). Fast keys keep the FIFO
+  fd open for the whole shell session (one `echo` per key on the TV,
+  no open+close), queued shell lines drain into single packets, RSA
+  key material is parsed once per process, sync pulls/pushes use a
+  reusable sliding buffer, and the UI drops live GPU blur blobs,
+  full-res preview decodes and per-tick service lookups.
 - **Mouse pad**: the same daemon creates a virtual uinput mouse
   (`GaneshTVRemote Mouse`) — drag to move the TV cursor, tap = left click,
   long-press = right click, plus wheel buttons. Touchpad mode converts

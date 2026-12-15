@@ -139,23 +139,15 @@ final class SamsungBackend implements TvBackend {
         }
     }
 
+    // Key frames are built as plain strings (key names are a fixed
+    // whitelist): sendKey runs on the UI thread per tap/hold-repeat, and
+    // JSONObject construction there was measurable jank.
     @Override
     public void sendKey(int androidCode) {
         String key = keyName(androidCode);
         if (key == null || ws == null || !ws.isOpen()) return;
-        try {
-            JSONObject o = new JSONObject();
-            o.put("method", "ms.remote.control");
-            JSONObject p = new JSONObject();
-            p.put("Cmd", "Click");
-            p.put("DataOfCmd", key);
-            p.put("Option", "false");
-            p.put("TypofofRemote", "SendRemoteKey");
-            o.put("params", p);
-            ws.sendText(o.toString());
-        } catch (Throwable t) {
-            android.util.Log.w("TVRemote", "samsung sendKey failed: " + t);
-        }
+        ws.sendText("{\"method\":\"ms.remote.control\",\"params\":{\"Cmd\":\"Click\",\"DataOfCmd\":\""
+                + key + "\",\"Option\":\"false\",\"TypofofRemote\":\"SendRemoteKey\"}}");
     }
 
     @Override
@@ -164,17 +156,12 @@ final class SamsungBackend implements TvBackend {
         for (int i = 0; i < text.length(); i++) {
             char ch = text.charAt(i);
             if (ch < 32 || ch > 126) continue;
-            try {
-                JSONObject o = new JSONObject();
-                o.put("method", "ms.remote.control");
-                JSONObject p = new JSONObject();
-                p.put("Cmd", "SendText");
-                p.put("DataOfCmd", String.valueOf(ch));
-                p.put("Option", "false");
-                p.put("TypofofRemote", "SendRemoteKey");
-                o.put("params", p);
-                ws.sendText(o.toString());
-            } catch (Throwable ignored) { }
+            String esc;
+            if (ch == '"') esc = "\\\"";
+            else if (ch == '\\') esc = "\\\\";
+            else esc = String.valueOf(ch);
+            ws.sendText("{\"method\":\"ms.remote.control\",\"params\":{\"Cmd\":\"SendText\",\"DataOfCmd\":\""
+                    + esc + "\",\"Option\":\"false\",\"TypofofRemote\":\"SendRemoteKey\"}}");
         }
     }
 

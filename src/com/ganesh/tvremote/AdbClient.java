@@ -68,9 +68,10 @@ import javax.crypto.Cipher;
  * "sunxi-ir-uinput") a tiny resident daemon (assets/evinjectd, source
  * in native/evinject.c) holds the input node open and writes evdev
  * events from FIFO lines. A key then costs one `echo` builtin in the
- * persistent shell (~1-2 ms on the TV) instead of forking the JVM
- * `input` command (~1 s on a low-RAM TV). Any failure permanently
- * falls back to `input keyevent` via the persistent shell.
+ * persistent shell (fd 3 held open on the FIFO for the shell session;
+ * queued lines are drained into single packets) instead of forking
+ * the JVM `input` command (~1 s on a low-RAM TV). Any failure falls
+ * back to `input keyevent` via the persistent shell.
  */
 final class AdbClient {
 
@@ -111,7 +112,29 @@ final class AdbClient {
     private final Object shellOpenLock = new Object();
 
     // Persistent interactive shell for low-latency key/text commands.
-    private final BlockingQueue<String> shellQueue = new LinkedBlockingQueue<>(64);
+    // Deep queue: bursts (hold-repeat, swipe-to-D-pad steps, mouse
+    // floods) must never drop a queued key line while the TV shell
+    // drains at its own pace.
+    private final BlockingQueue<String> shellQueue = new LinkedBlockingQueue<>(256);
+
+    // Cached RSA keypair + encoded public key: parsed/derived once per
+    // process instead of on every (re)connect handshake.
+    private volatile KeyPair cachedKeyPair;
+    private volatile byte[] cachedPubBytes;
+    private volatile long evinjectAssetLen = -1;
+
+    // Persistent-shell fd 3 held open on the evdev FIFO (see sendFifo).
+    // Owned exclusively by the shell-writer thread: lines tagged with
+    // FIFO_MARK are translated there, so any caller thread (UI, widget,
+    // QS tile) can queue fast-path commands without races. The writer
+    // (re)opens fd 3 only when the shell stream identity changes or the
+    // daemon chain was restarted (fifoRestartGen bump).
+    private static final String FIFO_MARK = "\u0001";
+    private static final String FIFO_SEP = "\u0002";
+    private volatile int fifoRestartGen = 0;
+    private boolean writerFifoOpen = false;
+    private Stream writerFifoStream = null;
+    private int writerFifoGen = -1;
     private volatile boolean shellOpen = false;
     private volatile Stream shellStream = null;
     private volatile Thread shellWriterThread = null;
@@ -170,7 +193,7 @@ final class AdbClient {
     private final AtomicBoolean evdevProbing = new AtomicBoolean(false);
     private final Object evdevChainLock = new Object();
     /** Bumped on external disconnects so a stale probe thread aborts.
-     *  Internal fresh reconnects (probe's own shellFresh) do not bump it. */
+     *  Internal reconnects (shell reopen after a drop) do not bump it. */
     private volatile int probeAbortGen = 0;
 
     AdbClient(Context c) {
@@ -180,6 +203,18 @@ final class AdbClient {
     // ------------------------------------------------------------------ keys
 
     private KeyPair loadOrCreateKeyPair() throws Exception {
+        KeyPair cached = cachedKeyPair;
+        if (cached != null) return cached;
+        synchronized (this) {
+            cached = cachedKeyPair;
+            if (cached != null) return cached;
+            KeyPair kp = loadOrCreateKeyPairSlow();
+            cachedKeyPair = kp;
+            return kp;
+        }
+    }
+
+    private KeyPair loadOrCreateKeyPairSlow() throws Exception {
         SharedPreferences sp = appCtx.getSharedPreferences("adb_key", Context.MODE_PRIVATE);
         String saved = sp.getString("private_pkcs8_b64", null);
         if (saved != null) {
@@ -228,6 +263,8 @@ final class AdbClient {
 
     /** Android adbkey.pub text format: base64(524-byte RSAPublicKey struct) + " ganesh@tvremote". */
     private byte[] publicKeyBytes(KeyPair kp) {
+        byte[] cp = cachedPubBytes;
+        if (cp != null) return cp;
         RSAPublicKey pub = (RSAPublicKey) kp.getPublic();
         BigInteger n = pub.getModulus();
         BigInteger r32 = BigInteger.ONE.shiftLeft(32);
@@ -245,7 +282,9 @@ final class AdbClient {
         }
         writeU32LE(bos, pub.getPublicExponent().longValue());
         String b64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
-        return (b64 + " ganesh@tvremote\0").getBytes(StandardCharsets.US_ASCII);
+        byte[] out = (b64 + " ganesh@tvremote\0").getBytes(StandardCharsets.US_ASCII);
+        cachedPubBytes = out;
+        return out;
     }
 
     private static byte[] toLittleEndian256(BigInteger val) {
@@ -272,22 +311,38 @@ final class AdbClient {
         byte[] data = new byte[0];
     }
 
+    // Reused only while holding `lock` (see sendPacket): no per-packet alloc.
+    private final byte[] sendHeader = new byte[24];
+
     private void sendPacket(int cmd, int arg0, int arg1, byte[] data) throws IOException {
-        if (data == null) data = new byte[0];
+        sendPacket(cmd, arg0, arg1, data, 0, data == null ? 0 : data.length);
+    }
+
+    private void sendPacket(int cmd, int arg0, int arg1, byte[] data, int off, int len) throws IOException {
+        if (data == null) { off = 0; len = 0; }
         CRC32 crc = new CRC32();
-        crc.update(data);
-        byte[] header = new byte[24];
-        putU32(header, 0, cmd);
-        putU32(header, 4, arg0);
-        putU32(header, 8, arg1);
-        putU32(header, 12, data.length);
-        putU32(header, 16, (int) crc.getValue());
-        putU32(header, 20, cmd ^ 0xffffffff);
+        if (len > 0) crc.update(data, off, len);
         synchronized (lock) {
             OutputStream o = out;
             if (o == null) throw new IOException("socket closed");
-            o.write(header);
-            o.write(data);
+            byte[] header = sendHeader;
+            putU32(header, 0, cmd);
+            putU32(header, 4, arg0);
+            putU32(header, 8, arg1);
+            putU32(header, 12, len);
+            putU32(header, 16, (int) crc.getValue());
+            putU32(header, 20, cmd ^ 0xffffffff);
+            if (len <= 8192) {
+                // Key/ack-sized packet: ONE write syscall instead of
+                // header+data. The allocation is trivial at this size.
+                byte[] pkt = new byte[24 + len];
+                System.arraycopy(header, 0, pkt, 0, 24);
+                if (len > 0) System.arraycopy(data, off, pkt, 24, len);
+                o.write(pkt);
+            } else {
+                o.write(header);
+                o.write(data, off, len);
+            }
             o.flush();
         }
     }
@@ -627,7 +682,13 @@ final class AdbClient {
 
     /** Runs a shell command on the TV and returns its stdout text. */
     String shell(String command) throws Exception {
-        byte[] data = execStream("shell:" + command, true);
+        return shellTimeout(command, 30000);
+    }
+
+    /** Live-connection shell() with a bounded wait (probe/verify paths:
+     *  a wedged adbd must not park those threads for the full 30 s). */
+    private String shellTimeout(String command, long timeoutMs) throws Exception {
+        byte[] data = execStream("shell:" + command, true, timeoutMs);
         return new String(data, StandardCharsets.UTF_8);
     }
 
@@ -637,10 +698,14 @@ final class AdbClient {
     }
 
     private byte[] execStream(String service, boolean textShell) throws Exception {
+        return execStream(service, textShell, 30000);
+    }
+
+    private byte[] execStream(String service, boolean textShell, long timeoutMs) throws Exception {
         Stream s = openStream(service, false);
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         try {
-            long deadline = System.currentTimeMillis() + 30000;
+            long deadline = System.currentTimeMillis() + timeoutMs;
             while (System.currentTimeMillis() < deadline) {
                 Packet p = s.inbox.poll(200, TimeUnit.MILLISECONDS);
                 if (p == null) {
@@ -719,16 +784,14 @@ final class AdbClient {
             head.write(dest.getBytes(StandardCharsets.UTF_8));
             sync.writePacket(head.toByteArray());
             try (java.io.FileInputStream fis = new java.io.FileInputStream(localFile)) {
-                byte[] buf = new byte[32768];
+                // Reused packet buffer: header (8B) + payload, no per-chunk
+                // stream/copy churn on multi-MB pushes (icons, recordings).
+                byte[] buf = new byte[32768 + 8];
+                buf[0] = 'D'; buf[1] = 'A'; buf[2] = 'T'; buf[3] = 'A';
                 int r;
-                while ((r = fis.read(buf)) >= 0) {
-                    ByteArrayOutputStream pkt = new ByteArrayOutputStream();
-                    pkt.write("DATA".getBytes(StandardCharsets.US_ASCII));
-                    byte[] ll = new byte[4];
-                    putU32(ll, 0, r);
-                    pkt.write(ll);
-                    pkt.write(buf, 0, r);
-                    sync.writePacket(pkt.toByteArray());
+                while ((r = fis.read(buf, 8, 32768)) > 0) {
+                    putU32(buf, 4, r);
+                    sync.writePacket(buf, 0, 8 + r);
                 }
             }
             ByteArrayOutputStream done = new ByteArrayOutputStream();
@@ -743,14 +806,43 @@ final class AdbClient {
 
     private final class SyncStream {
         private final Stream s;
-        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        // Sliding window buffer [start, end): appends are amortised,
+        // reads copy out exactly n bytes. (The old ByteArrayOutputStream
+        // version copied the whole buffer 3x per readFully call — O(n^2)
+        // churn on multi-MB pulls.)
+        private byte[] buf = new byte[8192];
+        private int start = 0;
+        private int end = 0;
 
         SyncStream(Stream s) {
             this.s = s;
         }
 
+        private void append(byte[] d, int off, int len) {
+            int avail = end - start;
+            if (end + len > buf.length) {
+                if (avail + len <= buf.length) {
+                    System.arraycopy(buf, start, buf, 0, avail);
+                } else {
+                    int cap = buf.length;
+                    while (cap < avail + len) cap <<= 1;
+                    byte[] nb = new byte[cap];
+                    System.arraycopy(buf, start, nb, 0, avail);
+                    buf = nb;
+                }
+                end = avail;
+                start = 0;
+            }
+            System.arraycopy(d, off, buf, end, len);
+            end += len;
+        }
+
         void writePacket(byte[] data) throws Exception {
-            sendPacket(A_WRTE, s.localId, s.remoteId, data);
+            writePacket(data, 0, data == null ? 0 : data.length);
+        }
+
+        void writePacket(byte[] data, int off, int len) throws Exception {
+            sendPacket(A_WRTE, s.localId, s.remoteId, data, off, len);
             // wait for OKAY ack (reader ACKs incoming WRTE; adbd ACKs ours)
             long deadline = System.currentTimeMillis() + 30000;
             while (System.currentTimeMillis() < deadline) {
@@ -761,7 +853,7 @@ final class AdbClient {
                 }
                 if (p.cmd == A_OKAY) return;
                 if (p.cmd == A_WRTE) {
-                    buffer.write(p.data);
+                    append(p.data, 0, p.data.length);
                 } else if (p.cmd == A_CLSE) {
                     throw new IOException("sync closed by device");
                 }
@@ -771,7 +863,7 @@ final class AdbClient {
 
         byte[] readFully(int n) throws Exception {
             long deadline = System.currentTimeMillis() + 30000;
-            while (buffer.size() < n) {
+            while (end - start < n) {
                 Packet p = s.inbox.poll(200, TimeUnit.MILLISECONDS);
                 if (p == null) {
                     if (s.failed) throw new IOException("connection lost");
@@ -779,16 +871,24 @@ final class AdbClient {
                     continue;
                 }
                 if (p.cmd == A_WRTE) {
-                    buffer.write(p.data);
+                    append(p.data, 0, p.data.length);
                 } else if (p.cmd == A_CLSE) {
                     throw new IOException("sync closed early");
                 }
+                deadline = System.currentTimeMillis() + 30000;
                 // OKAY stray ack: ignore
             }
-            byte[] all = buffer.toByteArray();
-            byte[] out = java.util.Arrays.copyOf(all, n);
-            buffer.reset();
-            buffer.write(all, n, all.length - n);
+            byte[] out = java.util.Arrays.copyOfRange(buf, start, start + n);
+            start += n;
+            if (start == end) {
+                start = 0;
+                end = 0;
+            } else if (start > 65536) {
+                int avail = end - start;
+                System.arraycopy(buf, start, buf, 0, avail);
+                end = avail;
+                start = 0;
+            }
             return out;
         }
     }
@@ -832,23 +932,17 @@ final class AdbClient {
     private void reconnectFreshLocked() throws Exception {
         if (lastHost == null) throw new IOException("no known TV endpoint yet");
         synchronized (lock) {
-            // Internal reconnect (e.g. probe's shellFresh): do not abort probe.
+            // Internal reconnect: do not abort a running probe.
             closeQuietlyInternal(false);
             connectLocked(lastHost, lastPort);
         }
     }
 
-    /**
-     * Run a shell command on a FRESH connection and return stdout.
-     * This TV's adbd delivers output/CLSE very slowly on reused-stream
-     * execs (observed multi-second/30 s stalls), while the first stream
-     * on a fresh connection returns promptly — the same reason the
-     * original code used fresh connections for output fetches.
-     */
-    private String shellFresh(String command) throws Exception {
-        reconnectFreshLocked();
-        return shell(command);
-    }
+    // NOTE: probe/heartbeat paths used to run via shellFresh() — a full
+    // disconnect + RSA re-handshake per call (the 20 s heartbeat check
+    // dropped the connection and cleared the key queue every cycle).
+    // With single-reader demux, live-connection streams are reliable, so
+    // everything now runs on the live connection via shell()/shellTimeout().
 
     private void ensureConnectedSync() throws Exception {
         if (isConnected()) return;
@@ -908,11 +1002,57 @@ final class AdbClient {
         }
     }
 
+    /** Queue a fast-path evdev command (echo payload for the FIFO, e.g.
+     *  "22", "M 3 -4", "L 99 600", "C"). The writer thread expands it to
+     *  `echo <payload> >&3`, opening fd 3 on the FIFO only when the
+     *  shell stream or daemon generation changed — one open per shell
+     *  session instead of open+echo+close (3 shell builtins + 2 syscalls)
+     *  per key on the TV. Falls back safely: after any reopen/restart the
+     *  first command re-opens fd 3. */
+    private void sendFifo(String payload) {
+        sendLine(FIFO_MARK + payload);
+    }
+
+    /** Builds the wire payload for a drained batch. FIFO-tagged lines are
+     *  translated here (writer thread only — no races) against the fd-3
+     *  state of the CURRENT shell stream. Called per send attempt, so a
+     *  retry after a shell reopen re-emits the fd-3 open line instead of
+     *  echoing into a dead fd. */
+    private String buildShellPayload(java.util.List<String> cmds) {
+        StringBuilder sb = null;
+        for (String c : cmds) {
+            if (sb == null) sb = new StringBuilder(128);
+            if (!c.isEmpty() && c.charAt(0) == '\u0001') {
+                String rest = c.substring(1);
+                int segStart = 0;
+                while (true) {
+                    int sep = rest.indexOf('\u0002', segStart);
+                    String seg = sep < 0 ? rest.substring(segStart) : rest.substring(segStart, sep);
+                    if (!writerFifoOpen) {
+                        sb.append("exec 3<>").append(EV_FIFO).append("; ");
+                        writerFifoOpen = true;
+                    }
+                    sb.append("echo ").append(seg).append(" >&3\n");
+                    if (sep < 0) break;
+                    segStart = sep + 1;
+                }
+            } else {
+                sb.append(c).append('\n');
+            }
+        }
+        return sb == null ? "" : sb.toString();
+    }
+
     private void shellWriterLoop() {
         while (true) {
-            String cmd;
+            java.util.List<String> batch = new java.util.ArrayList<>(4);
             try {
-                cmd = shellQueue.take();
+                batch.add(shellQueue.take());
+                // Drain everything already queued (bursts from hold-repeat,
+                // swipe-to-D-pad, mouse floods) into ONE packet: one ADB
+                // WRTE + one flush instead of one per line.
+                String nxt;
+                while ((nxt = shellQueue.poll()) != null) batch.add(nxt);
             } catch (InterruptedException e) {
                 return;
             }
@@ -924,10 +1064,19 @@ final class AdbClient {
                     if (s == null || s.failed || s.closedByRemote) {
                         throw new IOException("shell stream stale");
                     }
+                    if (s != writerFifoStream || fifoRestartGen != writerFifoGen) {
+                        writerFifoStream = s;
+                        writerFifoGen = fifoRestartGen;
+                        writerFifoOpen = false;
+                    }
+                    String payload = buildShellPayload(batch);
                     sendPacket(A_WRTE, s.localId, s.remoteId,
-                            (cmd + "\n").getBytes(StandardCharsets.UTF_8));
+                            payload.getBytes(StandardCharsets.UTF_8));
                     break;
                 } catch (Throwable e) {
+                    // The fd-3 open line may not have reached the shell:
+                    // force a re-open on the next attempt.
+                    writerFifoOpen = false;
                     shellOpen = false;
                     Stream s = shellStream;
                     if (s != null && (s.failed || s.closedByRemote)) shellStream = null;
@@ -990,10 +1139,10 @@ final class AdbClient {
         if (!evdevProbing.compareAndSet(false, true)) return;
         Thread th = new Thread(() -> {
             try {
-                // Let RemoteService.tryOne's serial/MAC verification execs
-                // finish on this connection first; probe's fresh
-                // reconnects would otherwise race them.
-                try { Thread.sleep(2500); } catch (InterruptedException ignored) { return; }
+                // Probe runs on the live demultiplexed connection, so it
+                // can start immediately: no reconnect races with
+                // RemoteService.tryOne's verification execs or with keys
+                // the user sends in the first seconds after connecting.
                 ensureEvdevFastPath();
             } finally {
                 evdevProbing.set(false);
@@ -1040,7 +1189,7 @@ final class AdbClient {
             // Full probe: find a *uinput* input device (evdev writes to
             // real hardware devices like sunxi-ir are ignored by the
             // kernel; writes to the uinput virtual device are injected).
-            String ge = shellFresh("getevent -p 2>/dev/null");
+            String ge = shellTimeout("getevent -p 2>/dev/null", 12000);
             String foundNode = null;
             String foundName = null;
             String[] lines = ge.split("\n");
@@ -1065,9 +1214,9 @@ final class AdbClient {
             }
             if (abort0 != probeAbortGen || !isConnected()) return;
 
-            String kl = shellFresh("cat /system/usr/keylayout/" + foundName + ".kl 2>/dev/null; "
+            String kl = shellTimeout("cat /system/usr/keylayout/" + foundName + ".kl 2>/dev/null; "
                     + "cat /vendor/usr/keylayout/" + foundName + ".kl 2>/dev/null; "
-                    + "cat /odm/usr/keylayout/" + foundName + ".kl 2>/dev/null");
+                    + "cat /odm/usr/keylayout/" + foundName + ".kl 2>/dev/null", 12000);
             Map<String, Integer> byName = new HashMap<>();
             for (String ln : kl.split("\n")) {
                 Matcher km = Pattern.compile("^\\s*key\\s+(\\d+)\\s+([A-Z0-9_]+)").matcher(ln.trim());
@@ -1104,12 +1253,33 @@ final class AdbClient {
 
     private boolean checkDaemonAlive(String node) {
         try {
-            String out = shellFresh("p=$(cat " + EV_PIDFILE + " 2>/dev/null); "
+            // Live-connection exec (no reconnect churn). Also reports the
+            // on-TV binary size: a stale evinjectd (e.g. pre-v2.7, whose
+            // supervisor recreates the FIFO) counts as "not alive" so the
+            // caller restarts the chain and pushes the current asset.
+            String out = shellTimeout("p=$(cat " + EV_PIDFILE + " 2>/dev/null); "
                     + "n=$(cat " + EV_NODEFILE + " 2>/dev/null); "
                     + "echo \"DNODE:$n\"; "
                     + "if [ -n \"$p\" ] && grep -aq evinjectd /proc/$p/cmdline 2>/dev/null; then echo DALIVE:1; else echo DALIVE:0; fi; "
-                    + "m=$(cat " + EV_MOUSEFILE + " 2>/dev/null); echo \"MOUSE:$m\"");
+                    + "m=$(cat " + EV_MOUSEFILE + " 2>/dev/null); echo \"MOUSE:$m\"; "
+                    + "echo \"BSZ:$(stat -c %s " + EV_BIN + " 2>/dev/null)\"", 12000);
             boolean alive = out.contains("DALIVE:1") && out.contains("DNODE:" + node);
+            long want = evinjectAssetLen;
+            if (want < 0) {
+                byte[] a = readAssetBytes("evinjectd");
+                want = a == null ? -1 : a.length;
+                evinjectAssetLen = want;
+            }
+            if (alive && want > 0) {
+                for (String ln : out.split("\n")) {
+                    String t = ln.trim();
+                    if (t.startsWith("BSZ:")) {
+                        try {
+                            if (Long.parseLong(t.substring(4).trim()) != want) alive = false;
+                        } catch (Throwable ignored) { }
+                    }
+                }
+            }
             mouseReady = alive && out.contains("MOUSE:ok");
             return alive;
         } catch (Throwable t) {
@@ -1128,7 +1298,7 @@ final class AdbClient {
     }
 
     /** (Re)starts the supervisor+daemon chain for node. Returns true if daemon is up.
-     *  Serialized on evdevChainLock; uses fresh-connection execs (see shellFresh). */
+     *  Serialized on evdevChainLock; runs on the live connection. */
     private boolean ensureDaemonChain(String node) {
         synchronized (evdevChainLock) {
             try {
@@ -1136,11 +1306,11 @@ final class AdbClient {
                 // stale pidfile after a TV reboot can't kill an innocent pid;
                 // the supervisor's cmdline contains "evinjectd" in its script),
                 // then report the on-TV binary size for the push decision.
-                String pre = shellFresh("for f in " + EV_PIDFILE + " " + EV_SUPPID + "; do "
+                String pre = shellTimeout("for f in " + EV_PIDFILE + " " + EV_SUPPID + "; do "
                         + "p=$(cat $f 2>/dev/null); "
                         + "if [ -n \"$p\" ] && grep -aq evinjectd /proc/$p/cmdline 2>/dev/null; then kill $p 2>/dev/null; echo killed:$p; fi; done; "
                         + "chmod 755 " + EV_BIN + " 2>/dev/null; "
-                        + "stat -c %s " + EV_BIN + " 2>/dev/null; echo PREOK");
+                        + "stat -c %s " + EV_BIN + " 2>/dev/null; echo PREOK", 12000);
                 android.util.Log.i("TVRemote", "evdev chain pre: " + pre.trim().replace("\n", " | "));
                 Thread.sleep(300);
 
@@ -1164,23 +1334,60 @@ final class AdbClient {
                     android.util.Log.i("TVRemote", "evdev chain pushed evinjectd " + bin.length + "B");
                 }
                 // Launch the binary supervisor via the persistent shell.
-                // It daemonizes itself (own session); we then idle briefly
-                // with NO socket activity before the wait-check's fresh
-                // reconnect. Launching via a one-shot exec instead loses
+                // It daemonizes itself (own session), so it survives the
+                // shell stream. Launching via a one-shot exec instead loses
                 // the child to adbd teardown (stream CLSE / socket close
                 // catches it before setsid on this loaded TV, long before
                 // it can write pidfiles - verified empirically).
-                sendLine("nohup " + EV_BIN + " sup " + node + " " + EV_FIFO + " "
+                String launchLine = "nohup " + EV_BIN + " sup " + node + " " + EV_FIFO + " "
                         + EV_PIDFILE + " " + EV_NODEFILE + " " + EV_SUPPID
-                        + " >/data/local/tmp/evinject-sup.log 2>&1 &");
-                android.util.Log.i("TVRemote", "evdev chain launch sent via persistent shell");
-                Thread.sleep(700);
-                String out = shellFresh("i=0; while [ $i -lt 20 ]; do "
+                        + " >/data/local/tmp/evinject-sup.log 2>&1 &";
+                String waitCmd = "i=0; while [ $i -lt 20 ]; do "
                         + "p=$(cat " + EV_PIDFILE + " 2>/dev/null); n=$(cat " + EV_NODEFILE + " 2>/dev/null); "
                         + "if [ -n \"$p\" ] && [ \"$n\" = \"" + node + "\" ] && grep -aq evinjectd /proc/$p/cmdline 2>/dev/null; then echo UP:$p; break; fi; "
-                        + "i=$((i+1)); sleep 0.2; done; echo WAITDONE");
-                android.util.Log.i("TVRemote", "evdev chain launch: " + out.trim().replace("\n", " | "));
-                return out.contains("UP:");
+                        + "i=$((i+1)); sleep 0.2; done; echo WAITDONE";
+                // This TV occasionally drops/delays the launch line under
+                // connect-time load (observed on-device v2.7.0: first
+                // launch never produced a supervisor, heartbeat retry at
+                // +20 s worked instantly). Retry once, but never spawn a
+                // second supervisor if one is already alive — just wait
+                // for its daemon child instead.
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    sendLine(launchLine);
+                    android.util.Log.i("TVRemote", "evdev chain launch sent via persistent shell (attempt " + (attempt + 1) + ")");
+                    Thread.sleep(700);
+                    String out = shellTimeout(waitCmd, 15000);
+                    android.util.Log.i("TVRemote", "evdev chain launch: " + out.trim().replace("\n", " | "));
+                    if (out.contains("UP:")) {
+                        // New supervisor incarnation (possibly a new binary):
+                        // the writer must re-open fd 3 on its next fast-path
+                        // command in case the FIFO inode changed.
+                        fifoRestartGen++;
+                        evinjectAssetLen = bin.length;
+                        return true;
+                    }
+                    if (attempt == 0) {
+                        String sup = "";
+                        try {
+                            sup = shellTimeout("s=$(cat " + EV_SUPPID + " 2>/dev/null); "
+                                    + "if [ -n \"$s\" ] && grep -aq evinjectd /proc/$s/cmdline 2>/dev/null; then echo SUPALIVE:$s; fi", 8000);
+                        } catch (Throwable ignored) { }
+                        if (sup.contains("SUPALIVE:")) {
+                            android.util.Log.i("TVRemote", "evdev supervisor alive but daemon child not up yet, waiting more");
+                            String out2 = shellTimeout(waitCmd, 15000);
+                            android.util.Log.i("TVRemote", "evdev chain launch(2nd wait): " + out2.trim().replace("\n", " | "));
+                            if (out2.contains("UP:")) {
+                                fifoRestartGen++;
+                                evinjectAssetLen = bin.length;
+                                return true;
+                            }
+                            break;
+                        }
+                        android.util.Log.w("TVRemote", "evdev launch produced no supervisor, retrying once");
+                        Thread.sleep(500);
+                    }
+                }
+                return false;
             } catch (Throwable t) {
                 android.util.Log.w("TVRemote", "ensureDaemonChain failed: " + t);
                 return false;
@@ -1194,36 +1401,49 @@ final class AdbClient {
      * works (TV reboot renumbered /dev/input/eventN) clears the cache and
      * re-probes from scratch. Never throws into the heartbeat path.
      */
+    private volatile long lastDaemonVerifyMs = 0;
+
     void verifyEvdevDaemon() {
-        // Never race a running probe (its fresh reconnects would also
-        // suppress/retrigger probes confusingly). Taking the probing
-        // flag here also suppresses probe launches from our own
-        // shellFresh reconnects while we work.
+        // Called from the 20 s heartbeat, but ACTUALLY verifying that often
+        // is pure churn: the on-TV supervisor already relaunches the daemon
+        // ~1 s after any crash, and the FIFO inode now survives restarts.
+        // So verify at most every 5 min, and always off-thread (a wedged
+        // adbd can make the check take seconds; the heartbeat loop and the
+        // key path must never wait for it).
+        if (evdevMap == null || evdevNode == null) return;
+        long now = System.currentTimeMillis();
+        if (now - lastDaemonVerifyMs < 300000) return;
+        // Never race a running probe.
         if (!evdevProbing.compareAndSet(false, true)) return;
-        boolean reprobe = false;
-        try {
-            synchronized (evdevChainLock) {
-                if (evdevMap == null || evdevNode == null) return;
-                if (!isConnected()) return;
-                if (checkDaemonAlive(evdevNode)) {
-                    fastKeysReady = true;
-                    return;
+        lastDaemonVerifyMs = now;
+        Thread th = new Thread(() -> {
+            boolean reprobe = false;
+            try {
+                synchronized (evdevChainLock) {
+                    if (evdevMap == null || evdevNode == null) return;
+                    if (!isConnected()) return;
+                    if (checkDaemonAlive(evdevNode)) {
+                        fastKeysReady = true;
+                        return;
+                    }
+                    fastKeysReady = false;
+                    android.util.Log.w("TVRemote", "evdev daemon not alive at verify, restarting");
+                    if (ensureDaemonChain(evdevNode)) {
+                        fastKeysReady = true;
+                        return;
+                    }
+                    evdevNode = null;
+                    evdevMap = null;
+                    reprobe = true;
                 }
-                fastKeysReady = false;
-                android.util.Log.w("TVRemote", "evdev daemon not alive at heartbeat, restarting");
-                if (ensureDaemonChain(evdevNode)) {
-                    fastKeysReady = true;
-                    return;
-                }
-                evdevNode = null;
-                evdevMap = null;
-                reprobe = true;
+            } catch (Throwable ignored) { }
+            finally {
+                evdevProbing.set(false);
             }
-        } catch (Throwable ignored) { }
-        finally {
-            evdevProbing.set(false);
-        }
-        if (reprobe) startProbeAsync();
+            if (reprobe) startProbeAsync();
+        }, "evdev-verify");
+        th.setDaemon(true);
+        th.start();
     }
 
     private byte[] readAssetBytes(String name) {
@@ -1246,9 +1466,9 @@ final class AdbClient {
         if (fastKeysReady && m != null) {
             Integer ev = m.get(code);
             if (ev != null) {
-                // exec 3<> opens the FIFO O_RDWR (never blocks, even if the
-                // daemon is mid-restart); echo is a shell builtin (~1 ms).
-                sendLine("exec 3<>" + EV_FIFO + "; echo " + ev + " >&3; exec 3>&-");
+                // Writer expands to `echo <ev> >&3` on the shell's
+                // persistent FIFO fd (opened O_RDWR once per shell).
+                sendFifo(String.valueOf(ev));
                 return;
             }
         }
@@ -1260,7 +1480,7 @@ final class AdbClient {
         if (fastKeysReady && m != null) {
             Integer ev = m.get(code);
             if (ev != null) {
-                sendLine("exec 3<>" + EV_FIFO + "; echo L " + ev + " 600 >&3; exec 3>&-");
+                sendFifo("L " + ev + " 600");
                 return;
             }
         }
@@ -1270,19 +1490,19 @@ final class AdbClient {
     /** Relative mouse move via the daemon's virtual mouse (counts, post-acceleration on TV). */
     void mouseMove(int dx, int dy) {
         if ((dx != 0 || dy != 0) && isMouseReady()) {
-            sendLine("exec 3<>" + EV_FIFO + "; echo M " + dx + " " + dy + " >&3; exec 3>&-");
+            sendFifo("M " + dx + " " + dy);
         }
     }
 
     void mouseClick(boolean rightButton) {
         if (isMouseReady()) {
-            sendLine("exec 3<>" + EV_FIFO + "; echo " + (rightButton ? "R" : "C") + " >&3; exec 3>&-");
+            sendFifo(rightButton ? "R" : "C");
         }
     }
 
     void mouseWheel(int steps) {
         if (steps != 0 && isMouseReady()) {
-            sendLine("exec 3<>" + EV_FIFO + "; echo W " + steps + " >&3; exec 3>&-");
+            sendFifo("W " + steps);
         }
     }
 
@@ -1291,7 +1511,7 @@ final class AdbClient {
         if (fastKeysReady && m != null) {
             String line = buildTypedLine(text, m);
             if (line != null) {
-                sendLine(line);
+                sendFifo(line);
                 return;
             }
         }
@@ -1299,12 +1519,14 @@ final class AdbClient {
         sendLine("input text '" + escaped + "'");
     }
 
-    /** Whole string typed as daemon key events in ONE shell line
+    /** Whole string typed as daemon key events in ONE queued FIFO item
      *  (typ. ~50 ms) instead of JVM `input text` fork (~1 s on TV).
-     *  Returns null if any char/shift is unmappable (caller falls back). */
+     *  Returns echo payloads joined by FIFO_SEP (the writer expands each
+     *  to `echo <payload> >&3`), or null if any char/shift is unmappable
+     *  (caller falls back to `input text`). */
     private String buildTypedLine(String text, Map<Integer, Integer> m) {
         Integer shiftEv = m.get(59); // SHIFT_LEFT
-        StringBuilder sb = new StringBuilder("exec 3<>").append(EV_FIFO).append("; ");
+        StringBuilder sb = new StringBuilder();
         boolean any = false;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
@@ -1348,13 +1570,17 @@ final class AdbClient {
             else if (c == '~') { ev = m.get(68); shift = true; }
             if (ev == null) return null;
             if (shift && shiftEv == null) return null;
-            if (shift) sb.append("echo D ").append(shiftEv).append(" >&3; ");
-            sb.append("echo ").append(ev).append(" >&3; ");
-            if (shift) sb.append("echo U ").append(shiftEv).append(" >&3; ");
+            if (shift) {
+                if (any) sb.append(FIFO_SEP);
+                sb.append("D ").append(shiftEv);
+                any = true;
+            }
+            if (any) sb.append(FIFO_SEP);
+            sb.append(ev);
             any = true;
+            if (shift) sb.append(FIFO_SEP).append("U ").append(shiftEv);
         }
         if (!any) return null;
-        sb.append("exec 3>&-");
         return sb.toString();
     }
 

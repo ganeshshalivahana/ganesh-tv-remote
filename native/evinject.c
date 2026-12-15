@@ -283,8 +283,13 @@ static int sup_main(const char *self, const char *node, const char *fifo,
         write_file(suppidfile, buf);
     }
     for (;;) {
-        unlink(fifo);
-        mkfifo(fifo, 0666);
+        /* Keep an existing FIFO inode across daemon restarts: the phone's
+         * persistent ADB shell holds it open on fd 3 (one open per shell
+         * session instead of open+echo+close per key). Unlink/recreate
+         * would strand that fd on an unlinked pipe and silently eat keys
+         * until the phone next restarts the chain. Queued bytes in the
+         * pipe survive a daemon restart and run when the child starts. */
+        if (access(fifo, F_OK) != 0) mkfifo(fifo, 0666);
         pid_t pid = fork();
         if (pid == 0) {
             execl(self, self, "run", node, fifo,
@@ -302,6 +307,11 @@ static int sup_main(const char *self, const char *node, const char *fifo,
 
 static int run_daemon(const char *node, const char *fifo,
                       const char *pidfile, const char *nodefile) {
+
+    /* Best effort: nudge our scheduling priority so a busy TV (app
+     * scans, media indexing) can't starve key injection. Needs
+     * privilege on some builds; failure is ignored. */
+    if (nice(-5) == -1) { /* fall through at normal priority */ }
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGHUP, SIG_IGN);

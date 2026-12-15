@@ -29,6 +29,9 @@ final class VolumeDialView extends View {
     private float accumulate = 0f;
     private float downX, downY;
     private long downTime;
+    // Cached across draws (was: new RectF + setTextSize in every onDraw
+    // during a 60 Hz drag — steady allocation churn/GC jank).
+    private final RectF rect = new RectF();
 
     VolumeDialView(Context c) {
         super(c);
@@ -43,6 +46,7 @@ final class VolumeDialView extends View {
         knobPaint.setColor(0xFFFFFFFF);
         textPaint.setColor(0xCCFFFFFF);
         textPaint.setTextAlign(Paint.Align.CENTER);
+        textPaint.setTextSize(30f);
         setMinimumHeight(180);
     }
 
@@ -51,12 +55,21 @@ final class VolumeDialView extends View {
     }
 
     @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        float cx = w / 2f;
+        float cy = h / 2f;
+        float r = Math.min(cx, cy) - 24f;
+        rect.set(cx - r, cy - r, cx + r, cy + r);
+    }
+
+    @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         float cx = getWidth() / 2f;
         float cy = getHeight() / 2f;
         float r = Math.min(cx, cy) - 24f;
-        RectF rect = new RectF(cx - r, cy - r, cx + r, cy + r);
+        if (rect.isEmpty()) rect.set(cx - r, cy - r, cx + r, cy + r);
         canvas.drawArc(rect, 135f, 270f, false, trackPaint);
         float sweep = Math.max(-135f, Math.min(135f, angleDeg + 90f));
         canvas.drawArc(rect, 135f, sweep, false, arcPaint);
@@ -65,7 +78,6 @@ final class VolumeDialView extends View {
         float ky = cy - (float) (Math.cos(rad) * r);
         canvas.drawCircle(kx, ky, 13f, knobPaint);
         canvas.drawCircle(cx, cy, 5f, textPaint);
-        textPaint.setTextSize(30f);
         canvas.drawText("VOL", cx, cy + 48f, textPaint);
     }
 

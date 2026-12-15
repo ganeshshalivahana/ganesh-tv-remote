@@ -153,24 +153,29 @@ final class WsClient {
         try {
             byte[] mask = new byte[4];
             random.nextBytes(mask);
-            ByteArrayOutputStream frame = new ByteArrayOutputStream();
-            frame.write(0x80 | opcode);
+            // Exact-size frame assembled in one buffer (was BAOS + a
+            // copy + per-byte writes): header + mask + masked payload.
             int len = payload.length;
+            int hdrLen = len < 126 ? 2 : (len <= 0xffff ? 4 : 10);
+            byte[] frame = new byte[hdrLen + 4 + len];
+            frame[0] = (byte) (0x80 | opcode);
+            int p = 1;
             if (len < 126) {
-                frame.write(0x80 | len);
+                frame[p++] = (byte) (0x80 | len);
             } else if (len <= 0xffff) {
-                frame.write(0x80 | 126);
-                frame.write((len >> 8) & 0xff);
-                frame.write(len & 0xff);
+                frame[p++] = (byte) (0x80 | 126);
+                frame[p++] = (byte) ((len >> 8) & 0xff);
+                frame[p++] = (byte) (len & 0xff);
             } else {
-                frame.write(0x80 | 127);
+                frame[p++] = (byte) (0x80 | 127);
                 long l = len;
-                for (int i = 7; i >= 0; i--) frame.write((int) ((l >> (8 * i)) & 0xff));
+                for (int i = 7; i >= 0; i--) frame[p++] = (byte) ((l >> (8 * i)) & 0xff);
             }
-            frame.write(mask);
-            for (int i = 0; i < len; i++) frame.write(payload[i] ^ mask[i % 4]);
+            System.arraycopy(mask, 0, frame, p, 4);
+            p += 4;
+            for (int i = 0; i < len; i++) frame[p + i] = (byte) (payload[i] ^ mask[i & 3]);
             synchronized (writeLock) {
-                out.write(frame.toByteArray());
+                out.write(frame);
                 out.flush();
             }
         } catch (Throwable ignored) {

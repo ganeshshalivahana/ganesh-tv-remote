@@ -45,6 +45,15 @@ final class TouchpadView extends View {
         listener = l;
     }
 
+    private void invalidateFinger(float px, float py) {
+        int r = 32; // 26px circle + stroke
+        int l = (int) Math.min(px, fingerX) - r;
+        int t = (int) Math.min(py, fingerY) - r;
+        int rr = (int) Math.max(px, fingerX) + r;
+        int b = (int) Math.max(py, fingerY) + r;
+        invalidate(Math.max(0, l), Math.max(0, t), Math.min(getWidth(), rr), Math.min(getHeight(), b));
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
@@ -79,12 +88,15 @@ final class TouchpadView extends View {
                 return true;
             }
             case MotionEvent.ACTION_MOVE: {
+                float px = fingerX, py = fingerY;
                 int idx = e.findPointerIndex(downPtr);
                 if (idx >= 0) {
                     fingerX = e.getX(idx);
                     fingerY = e.getY(idx);
                 }
-                invalidate();
+                // Partial redraw: only old+new finger-circle bounds
+                // (full invalidate repainted the whole pad per event).
+                invalidateFinger(px, py);
                 return true;
             }
             case MotionEvent.ACTION_UP: {

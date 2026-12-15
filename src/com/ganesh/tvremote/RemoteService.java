@@ -439,14 +439,10 @@ public final class RemoteService extends Service {
                 }
             } catch (Throwable ignored) { }
             SharedPreferences sp = getSharedPreferences("state", MODE_PRIVATE);
-            // learn MAC first (for profile + Wake-on-LAN)
+            // MAC was already parsed from the combined info exec above
+            // (and saved to prefs there); a second exec here only doubled
+            // connect latency on TVs whose adbd lags reused streams.
             String mac = sp.getString("tv_mac", "");
-            try {
-                String macOut = adb.shell("cat /sys/class/net/eth0/address 2>/dev/null; cat /sys/class/net/wlan0/address 2>/dev/null");
-                java.util.regex.Matcher mm = java.util.regex.Pattern
-                        .compile("([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}").matcher(macOut);
-                if (mm.find()) mac = mm.group().toLowerCase(java.util.Locale.US);
-            } catch (Throwable ignored) { }
             // desired TV: explicit profile selection wins, else last-connected serial
             String desired = sp.getString("active_serial", "");
             if (desired.isEmpty()) desired = sp.getString("tv_serial", "");

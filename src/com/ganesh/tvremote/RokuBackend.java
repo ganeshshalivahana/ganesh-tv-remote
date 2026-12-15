@@ -50,34 +50,54 @@ final class RokuBackend implements TvBackend {
         c.setConnectTimeout(5000);
         c.setReadTimeout(8000);
         c.setRequestProperty("User-Agent", "GaneshTVRemote");
+        boolean ok = false;
         try {
             int code = c.getResponseCode();
             StringBuilder sb = new StringBuilder();
             java.io.InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
             if (in != null) {
                 BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
-                String line;
-                while ((line = br.readLine()) != null) sb.append(line).append("\n");
+                try {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line).append("\n");
+                } finally {
+                    br.close();
+                }
             }
             if (code < 200 || code >= 300) throw new java.io.IOException("HTTP " + code + " on " + path);
+            ok = true; // fully drained: connection returns to the keep-alive pool
             return sb.toString();
         } finally {
-            c.disconnect();
+            if (!ok) c.disconnect();
         }
     }
 
     private void post(String path) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url(path)).openConnection();
         c.setRequestMethod("POST");
-        c.setConnectTimeout(5000);
-        c.setReadTimeout(8000);
+        // Keys must fail fast: on the single-threaded sender a 5 s TV stall
+        // backlogged every following key into a late burst.
+        c.setConnectTimeout(2500);
+        c.setReadTimeout(4000);
         c.setDoOutput(true);
         c.setRequestProperty("Content-Length", "0");
+        boolean ok = false;
         try {
             int code = c.getResponseCode();
+            // Drain the (tiny) response so the connection is reusable:
+            // keep-alive saves a TCP handshake per keypress/text char.
+            try {
+                java.io.InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+                if (in != null) {
+                    byte[] buf = new byte[256];
+                    while (in.read(buf) >= 0) { }
+                    in.close();
+                }
+            } catch (Throwable ignored) { }
             if (code < 200 || code >= 300) throw new java.io.IOException("HTTP " + code + " on " + path);
+            ok = true;
         } finally {
-            c.disconnect();
+            if (!ok) c.disconnect();
         }
     }
 

@@ -37,6 +37,11 @@ final class SonyBackend implements TvBackend {
     @Override public String deviceId() { return "sony@" + host; }
 
     private String soap(String serviceUrn, String action, String innerXml) throws Exception {
+        return soap(serviceUrn, action, innerXml, 5000, 8000);
+    }
+
+    private String soap(String serviceUrn, String action, String innerXml,
+                        int connectTimeoutMs, int readTimeoutMs) throws Exception {
         String body = "<?xml version=\"1.0\"?>"
                 + "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
                 + "<s:Body>"
@@ -46,8 +51,8 @@ final class SonyBackend implements TvBackend {
                 + "</s:Body></s:Envelope>";
         HttpURLConnection c = (HttpURLConnection) new URL("http://" + host + ":" + port + "/soapapi").openConnection();
         c.setRequestMethod("POST");
-        c.setConnectTimeout(5000);
-        c.setReadTimeout(8000);
+        c.setConnectTimeout(connectTimeoutMs);
+        c.setReadTimeout(readTimeoutMs);
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "text/xml; charset=UTF-8");
         c.setRequestProperty("SOAPACTION", "\"urn:schemas-sony-com:service:" + serviceUrn + ":1#" + action + "\"");
@@ -124,7 +129,9 @@ final class SonyBackend implements TvBackend {
         // Network on a background thread (button taps arrive on the main thread).
         netExec.execute(() -> {
             try {
-                soap("IRCC", "X_SendRemoteCommand", "<IRCCCode>" + code + "</IRCCCode>");
+                // Fail fast on keys: a stalled TV must not backlog stale
+                // keypresses on the single-threaded sender.
+                soap("IRCC", "X_SendRemoteCommand", "<IRCCCode>" + code + "</IRCCCode>", 2500, 4000);
             } catch (Throwable t) {
                 android.util.Log.w("TVRemote", "sony sendKey failed: " + t.getMessage());
             }

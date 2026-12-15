@@ -295,21 +295,25 @@ final class LgBackend implements TvBackend {
 
     @Override
     public void sendKey(int androidCode) {
+        // Hot keys (volume repeat, dpad) build frames as plain strings:
+        // this runs on the UI thread per tap/repeat.
         // volume via main socket requests
         if (androidCode == 24 || androidCode == 25) {
             int vol = volume < 0 ? 50 : volume + (androidCode == 24 ? 2 : -2);
             if (vol < 0) vol = 0;
             if (vol > 100) vol = 100;
             volume = vol;
-            try {
-                JSONObject p = new JSONObject();
-                p.put("volume", vol);
-                sendRequestFire("ssap://audio/setVolume", p);
-            } catch (Throwable ignored) { }
+            if (mainSocket != null && mainSocket.isOpen()) {
+                mainSocket.sendText("{\"type\":\"request\",\"id\":\"req" + System.nanoTime()
+                        + "\",\"uri\":\"ssap://audio/setVolume\",\"payload\":{\"volume\":" + vol + "}}");
+            }
             return;
         }
         if (androidCode == 164) {
-            try { sendRequestFire("ssap://audio/setMute", new JSONObject().put("mute", true)); } catch (Throwable ignored) { }
+            if (mainSocket != null && mainSocket.isOpen()) {
+                mainSocket.sendText("{\"type\":\"request\",\"id\":\"req" + System.nanoTime()
+                        + "\",\"uri\":\"ssap://audio/setMute\",\"payload\":{\"mute\":true}}");
+            }
             return;
         }
         if (androidCode == 26 || androidCode == 224) {
@@ -318,16 +322,12 @@ final class LgBackend implements TvBackend {
         }
         String name = buttonName(androidCode);
         if (name == null) return;
-        try {
-            JSONObject o = new JSONObject();
-            o.put("type", "button");
-            o.put("name", name);
-            if (inputSocket != null && inputSocket.isOpen()) {
-                inputSocket.sendText(o.toString());
-            } else if (mainSocket != null && mainSocket.isOpen()) {
-                mainSocket.sendText(o.toString());
-            }
-        } catch (Throwable ignored) { }
+        String frame = "{\"type\":\"button\",\"name\":\"" + name + "\"}";
+        if (inputSocket != null && inputSocket.isOpen()) {
+            inputSocket.sendText(frame);
+        } else if (mainSocket != null && mainSocket.isOpen()) {
+            mainSocket.sendText(frame);
+        }
     }
 
     private void sendRequestFire(String uri, JSONObject payload) throws Exception {
